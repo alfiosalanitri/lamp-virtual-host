@@ -2,6 +2,8 @@
 ***lamp_virtual_host** - create or delete an apache virtual host with database mysql support, custom fast-cgi php version and 
 ssl certificate*
 
+> 📖 Full write-up (how it works, design choices, limitations): [alfiosalanitri.it/projects/lamp-virtual-host](https://www.alfiosalanitri.it/projects/lamp-virtual-host)
+
 # DESCRIPTION
 With lamp_virtual_host bash script you can add/delete an apache virtual host to/from your LAMP stack. You can also to add a database with custom user associated and choose one of yours fast-cgi php module if installed.
 
