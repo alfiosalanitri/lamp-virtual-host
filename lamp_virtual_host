@@ -1,15 +1,15 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
 # NAME
 # lamp_virtual_host - create or delete an apache virtual host with database mysql support, custom fast-cgi php version and ssl certificate
 #
 #
 # INSTALLATION
-#	sudo mv lamp_virtual_host /usr/bin
-#	sudo chmod +x /usr/bin/lamp_virtual_host
+#	./install.sh          (dependencies + script)
+#	sudo make install     (script only)
 #
 # REQUIREMENTS
-#	- A debian linux distribution like Ubuntu or Debian
+#	- Debian/Ubuntu, Arch Linux or Fedora/RHEL and their derivatives
 #	- Stack Lamp: Apache, Mysql (optional), Php
 #	- php-fpm module (optional)
 #	- mkcert or certbot for ssl certificate (optional)
@@ -32,6 +32,20 @@ icon_ok='\xE2\x9C\x94'
 icon_ko='\xe2\x9c\x97'
 icon_wait='\xE2\x8C\x9B'
 icon_rocket='\xF0\x9F\x9A\x80'
+
+#############################################################
+# Paths
+# LVH_ROOT is a filesystem prefix used by the test suite to
+# run the script inside a sandbox. Leave it empty.
+#############################################################
+LVH_ROOT=${LVH_ROOT:-}
+www_dir="$LVH_ROOT/var/www"
+hosts_file="$LVH_ROOT/etc/hosts"
+letsencrypt_dir="$LVH_ROOT/etc/letsencrypt"
+
+# how many times a password rejected by the server policy can be typed again
+password_attempts=3
+
 #############################################################
 # Help
 #############################################################
@@ -40,18 +54,55 @@ cat << EOF
 Copyright (C) 2022 by Alfio Salanitri
 Website: https://github.com/alfiosalanitri/lamp-virtual-host
 
-Usage: $(basename $0) -a www.example.com,shop.example.com -d public /path/to/www.example.com
+Usage: $(basename "$0") -a www.example.com,shop.example.com -d public /path/to/www.example.com
 
 Options
 -a
-  One or more aliases (optional)
+  One or more aliases, comma separated (optional)
 -d
   Custom directory with public files (optional) (default public_html)
 -h
   show this help
-    
+
 EOF
-} 
+}
+
+#############################################################
+# Output and input
+#############################################################
+ok()      { printf '[%b] %b\n' "${green}${icon_ok}${nocolor}" "$1"; }
+ko()      { printf '[%b] %b\n' "${red}${icon_ko}${nocolor}" "$1"; }
+waiting() { printf '%b %b\n' "${yellow}${icon_wait}${nocolor}" "$1"; }
+die()     { ko "$1"; exit 1; }
+
+section() {
+  printf '\n***************************\n* %s\n***************************\n\n' "$1"
+}
+
+# choose VARIABLE "prompt" option...
+# store the selected option in VARIABLE. Exit if there is no more input.
+choose() {
+  local __target=$1 __choice
+  PS3=$2
+  shift 2
+  select __choice in "$@"; do
+    if [ -n "$__choice" ]; then
+      printf -v "$__target" '%s' "$__choice"
+      return 0
+    fi
+    ko "$REPLY isn't a valid option. Try again"
+  done
+  die "No option selected, exiting."
+}
+
+# ask VARIABLE "question" [-s]
+ask() {
+  local __target=$1 __question=$2 __silent=${3:-} __answer=""
+  IFS= read -r ${__silent:+-s} -p "$__question" __answer || die "No more input, exiting."
+  [ -z "$__silent" ] || echo ""
+  printf -v "$__target" '%s' "$__answer"
+}
+
 #############################################################
 # Functions
 #############################################################
@@ -67,769 +118,693 @@ max_input_vars=5000
 EOF
 }
 
-# check if given package is installed 
+# check if given package is installed
 check_required_package() {
-  if ! command -v $1 &> /dev/null; then
-   	printf "[${red}${icon_ko}${nocolor}] Sorry, but ${green}${1}${nocolor} is required. Install it with apt install $1.\n"
-   	exit 1;
+  command -v "$1" &> /dev/null ||
+    die "Sorry, but ${green}${1}${nocolor} is required. Install it with $install_hint $1."
+}
+
+is_valid_hostname() {
+  [[ "$1" =~ ^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?$ ]] && [ "$1" != "localhost" ]
+}
+
+#############################################################
+# Platform
+# Detected from the layout of apache and php, not from the
+# distribution name, so derivatives work too.
+#  debian: several php versions, sites-available + a2ensite
+#  arch:   one php version, vhosts included by httpd.conf
+#  fedora: one php version, vhosts in conf.d
+#############################################################
+detect_platform() {
+  if [ -d "$LVH_ROOT/etc/apache2" ]; then
+    platform="debian"
+    apache_dir="$LVH_ROOT/etc/apache2"
+    vhost_dir="$apache_dir/sites-available"
+    php_dir="$LVH_ROOT/etc/php"
+    web_user="www-data"
+    apache_service="apache2"
+    install_hint="apt install"
+  elif [ -f "$LVH_ROOT/etc/httpd/conf/httpd.conf" ] && [ -d "$LVH_ROOT/etc/php-fpm.d" ]; then
+    platform="fedora"
+    apache_dir="$LVH_ROOT/etc/httpd"
+    vhost_dir="$apache_dir/conf.d"
+    php_dir="$LVH_ROOT/etc"
+    web_user="apache"
+    apache_service="httpd"
+    install_hint="dnf install"
+  elif [ -f "$LVH_ROOT/etc/httpd/conf/httpd.conf" ]; then
+    platform="arch"
+    apache_dir="$LVH_ROOT/etc/httpd"
+    vhost_dir="$apache_dir/conf/lamp-vhosts"
+    php_dir="$LVH_ROOT/etc/php"
+    web_user="http"
+    apache_service="httpd"
+    install_hint="pacman -S"
+  else
+    die "Apache not found (${green}/etc/apache2${nocolor} or ${green}/etc/httpd${nocolor}). Run ./install.sh first."
   fi
 }
 
-# create a fastcgi pool for domain
-create_fastcgi_pool () {
-  #copy the www.conf pool file and change [www] and listen address
-  fcgi_php_v=$1
-  fcgi_pool_name=$2
-  fcgi_config_file=/etc/php/$fcgi_php_v/fpm/pool.d/$fcgi_pool_name.conf
-  if [ ! -f "/etc/php/$fcgi_php_v/fpm/pool.d/www.conf" ]; then
-    printf "[${red}${icon_ko}${nocolor}] Sorry, but ${green}/etc/php/$fcgi_php_v/fpm/pool.d/www.conf${nocolor} config file doesn't exists.\n"
-   	exit 1;
+# is the apache module enabled?
+apache_module_enabled() {
+  if [ "$platform" == "debian" ]; then
+    [ -e "$apache_dir/mods-enabled/$1.load" ]
+  else
+    cat "$apache_dir/conf/httpd.conf" "$apache_dir"/conf.modules.d/*.conf 2>/dev/null |
+      grep -qE "^[[:space:]]*LoadModule[[:space:]]+${1}_module[[:space:]]"
   fi
-	sudo cp /etc/php/$fcgi_php_v/fpm/pool.d/www.conf $fcgi_config_file
-	sudo sed -i "s/\[www\]/\[$fcgi_pool_name\]/g" $fcgi_config_file
-	pool_address_from="listen = $(sudo awk -F'= ' '/^listen = / { print $2}' $fcgi_config_file)"
-	pool_address_to=$(sudo echo $pool_address_from | sed -e "s/-fpm.sock/-$fcgi_pool_name-fpm.sock/g")
-	sudo sed -i "s|$pool_address_from|$pool_address_to|" $fcgi_config_file
-	#reload service
-	sudo systemctl restart php${fcgi_php_v}-fpm.service
+}
+
+# list the php versions with an installed fpm (debian only)
+get_fpm_versions() {
+  local conf version
+  for conf in "$php_dir"/*/fpm/pool.d/www.conf; do
+    [ -f "$conf" ] || continue
+    version=${conf#"$php_dir"/}
+    echo "${version%%/*}"
+  done | sort -V
+}
+
+# the functions below take the php version, empty on single version platforms
+fpm_pool_dir() {
+  case $platform in
+    debian) echo "$php_dir/$1/fpm/pool.d" ;;
+    *) echo "$php_dir/php-fpm.d" ;;
+  esac
+}
+
+fpm_service() {
+  echo "php$1-fpm"
+}
+
+fpm_socket() {
+  case $platform in
+    debian) echo "/run/php/php$1-$2-fpm.sock" ;;
+    arch) echo "/run/php-fpm/php-fpm-$2.sock" ;;
+    fedora) echo "/run/php-fpm/$2.sock" ;;
+  esac
+}
+
+# create a fastcgi pool for domain
+create_fastcgi_pool() {
+  local version=$1 pool=$2 pool_dir config_file service
+  pool_dir=$(fpm_pool_dir "$version")
+  config_file="$pool_dir/$pool.conf"
+  service=$(fpm_service "$version")
+
+  [ -f "$pool_dir/www.conf" ] ||
+    die "Sorry, but ${green}$pool_dir/www.conf${nocolor} config file doesn't exists."
+
+  # copy the www.conf pool file and change [www] and listen address
+  sudo cp "$pool_dir/www.conf" "$config_file" || die "Cannot create $config_file."
+  sudo sed -i \
+    -e "s/^\[www\]/[$pool]/" \
+    -e "s|^listen = .*|listen = $(fpm_socket "$version" "$pool")|" \
+    "$config_file"
+
+  sudo systemctl restart "$service.service" ||
+    ko "$service not restarted. Check ${green}journalctl -u $service${nocolor}."
 }
 
 # return the http status code of an url
 get_http_status_code() {
-  wget -NS $1 2>&1 | grep "HTTP/" | tail -n 1 |  awk '{print $2}'
+  wget --spider -S "$1" 2>&1 | grep "HTTP/" | tail -n 1 | awk '{print $2}'
 }
-#############################################################
-# Check Dependencies
-#############################################################
-# Check Apache
-if [ ! -d /etc/apache2 ]; then
-  printf "[${red}${icon_ko}${nocolor}] Sorry, but ${green}/etc/apache2${nocolor} is required.\n"
-  exit 1
-fi
-# Check php
-if [ -z "$(ls -A "/etc/php")" ]; then
-  printf "[${red}${icon_ko}${nocolor}] Sorry, but ${green}/etc/php${nocolor} is required.\n"
-  exit 1
-fi
+
+# return the tag names of the github releases found at the given api url
+get_github_tags() {
+  wget -q -O - "$1" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
+}
+
+restart_apache() {
+  local restart=(systemctl restart "$apache_service")
+  [ "$platform" != "debian" ] || restart=(service apache2 restart)
+  if sudo "${restart[@]}" > /dev/null 2>&1; then
+    ok "Apache reloaded!"
+    return 0
+  fi
+  ko "Apache not restarted. Check the configuration with ${green}sudo apachectl configtest${nocolor}."
+  return 1
+}
+
+restart_fail2ban() {
+  command -v fail2ban-client &>/dev/null || return 0
+  sudo systemctl restart fail2ban.service && ok "fail2ban restarted!"
+}
+
+# remove the hosts line added for this domain, and only that one
+remove_from_hosts() {
+  local tmp
+  tmp=$(mktemp) || die "Cannot create a temporary file."
+  if awk -v domain="$1" '!($1 == "127.0.0.1" && $2 == domain)' "$hosts_file" > "$tmp"; then
+    # shellcheck disable=SC2024
+    # tee keeps owner, permissions and inode of the original file
+    sudo tee "$hosts_file" < "$tmp" > /dev/null
+  fi
+  rm -f "$tmp"
+}
 
 #############################################################
-# Get options
+# Database
 #############################################################
-while getopts 'ha:d:' option; do
-	case "${option}"
-		in
-		h)
-			display_help
-			exit 1
-			;;			
-		a)
-  		server_alias_with_comma=$OPTARG
-			#replace comma with space if it exist
-      if [[ "$server_alias_with_comma" =~ .*"," ]]; then
-        server_alias_with_space="$(echo $server_alias_with_comma | sed -e 's/,/ /gm;t;d')"
-      else
-        server_alias_with_space=$server_alias_with_comma
-      fi
-			;;
-		d)
-			custom_public_dir=$OPTARG
-			;;
-		?)
-			display_help
-			exit 1
-			;;
-	esac
-done
-shift "$(($OPTIND -1))"
+# run the sql statement as super admin. The sql and the password are
+# never passed as arguments, so they are not visible in the process list.
+run_sql() {
+  local client options status password
+  # recent mariadb releases deprecate the mysql command
+  client=$(command -v mariadb || command -v mysql)
+  # mktemp creates a file that only the current user can read
+  options=$(mktemp) || die "Cannot create a temporary file."
+  password=${database_password//\\/\\\\}
+  printf '[client]\npassword="%s"\n' "${password//\"/\\\"}" > "$options"
+  "$client" --defaults-extra-file="$options" -h "$database_host" -P "$database_port" \
+    -u "$database_user" -N -B <<< "$1"
+  status=$?
+  rm -f "$options"
+  return $status
+}
 
-#check if the last args is a valid directory
-if [ ! -d "$*" ]; then
-  printf "[${red}${icon_ko}${nocolor}] Type the directory that include your website (with final slash). ${red}N.B.${nocolor} rename the directory with website domain. Example: www.example.com\n"
-  exit 1
-fi
+escape_sql_string() {
+  local value=${1//\\/\\\\}
+  printf '%s' "${value//\'/\'\'}"
+}
 
-#domain name that is used for virtual host
-domain=$(basename "$*")
+database_exists() {
+  run_sql "show databases;" | grep -Fxq -- "$1"
+}
 
-#this is the string used in /etc/hosts file (127.0.0.1   example.com)
-hosts_domain=$domain
-#if there is one or more aliases, add this to hosts_domain list
-if [ -n "$server_alias_with_space" ]; then
-	hosts_domain="$domain $server_alias_with_space"
-fi
+database_user_exists() {
+  [ -n "$(run_sql "select user from mysql.user where user='$1' and host='$database_host';")" ]
+}
 
-#this is the website url
-website_url="http://$domain/"
+create_database_user() {
+  local name=$1 password attempt=1 error
 
-#this is the domain alias space separated to add to virtual host file
-server_alias=$server_alias_with_space
-
-#certbot config domains
-certbot_domains=$domain
-#if there is one or more aliases, add to certbot domain comma separated
-if [ -n "$server_alias_with_comma" ]; then
-	certbot_domains="${domain},${server_alias_with_comma}"
-fi
-
-#full path of website
-path="$(pwd)/${domain}/"
-
-#default file directory
-public_dir="public_html"
-#if user type custom public directory, use this.
-if [ -n "$custom_public_dir" ]; then
-	public_dir=${custom_public_dir%/}
-fi
-
-#environment type
-environment_type=""
-
-#action type
-action_type=""
-
-#php fastcgi
-fastcgi=""
-fastcgi_ssl=""
-fastcgi_pool_name=$(echo $domain | sed -E 's/\.//gm;t;d')
-
-#############################################################
-# User choises
-#############################################################
-echo ""
-echo "***************************"
-echo "* 1. ENVIRONMENT TYPE"
-echo "***************************"
-echo ""
-sudo printf "${yellow}${icon_wait}${nocolor} Choose the environment type for ${green}$domain${nocolor}\n"
-echo ""
-PS3="Type 1 or 2: "
-actions=("development" "production")
-select action in "${actions[@]}"; do
-  case $action in
-  "development")
-    printf "[${green}${icon_ok}${nocolor}] Good, I will create the ssl certificate with mkcert for local use only.\n"
-    environment_type=$action
-    break
-    ;;
-  "production")
-    printf "[${green}${icon_ok}${nocolor}] Make sure you have added the domain dns that point to this server for activate the let's encrypt certificate.\n"
-    environment_type=$action
-    break
-    ;;
-  *) printf "[${red}${icon_ko}${nocolor}] $REPLY isn't a valid option. Try again\n" ;;
-  esac
-done
-
-# create/delete domain
-echo ""
-echo "***************************"
-echo "* 2. VIRTUAL HOST"
-echo "***************************"
-echo ""
-printf "${yellow}${icon_wait}${nocolor} Do you want to CREATE or DELETE the virtual host ${green}$domain${nocolor}?\n"
-echo ""
-PS3="Type 1 or 2: "
-actions=("create" "delete")
-select action in "${actions[@]}"; do
-  case $action in
-  "create")
-    #check if exists the virtual host
-    if [ -d /var/www/"$domain" ]; then
-      printf "[${red}${icon_ko}${nocolor}] Sorry, but this virtual host already exists.\n"
-      exit 1
-    fi
-    action_type=$action
-    break
-    ;;
-  "delete")
-    action_type=$action
-    break
-    ;;
-  *) printf "[${red}${icon_ko}${nocolor}] $REPLY isn't a valid option. Try again\n" ;;
-  esac
-done
-printf "[${green}${icon_ok}${nocolor}] Good, I will to ${green}$action_type${nocolor} the virtual host. Now...\n"
-
-# create/delete database
-echo "***************************"
-echo "* 3. DATABASE"
-echo "***************************"
-echo ""
-printf "${yellow}${icon_wait}${nocolor} Do you want to ${green}$action_type${nocolor} the database?\n"
-echo ""
-PS3="Type 1 or 2: "
-actions=("Yes" "No")
-select action in "${actions[@]}"; do
-  case $action in
-  "Yes")
-    # Check if exists
-    check_required_package mysql
-
-    #ok mysql is installed
-    read -p "Type the database name: " database_name
-    database_name=${database_name}
-    if [ "$database_name" == "" ]; then
-      printf "[${red}${icon_ko}${nocolor}] Database name is required.\n"
-      exit 1
-    fi
-  
-    read -p "Type the database host (leave empty for localhost): " database_host
-    database_host=${database_host:-localhost}
-
-    read -p "Type the database port (leave empty for 3306): " database_port
-    database_port=${database_port:-3306}
-    
-    read -p "Type the super admin username: " database_user
-    database_user=${database_user}
-    if [ "$database_user" == "" ]; then
-      printf "[${red}${icon_ko}${nocolor}] Database super admin username is required.\n"
-      exit 1
+  while true; do
+    ask password "Type a strong password for this user: " -s
+    if [ -z "$password" ]; then
+      error="The password is required."
+    elif error=$(run_sql "create user '$name'@'$database_host' identified by '$(escape_sql_string "$password")';" 2>&1); then
+      return 0
+    elif [[ "$error" != *"ERROR 1819"* ]]; then
+      # not a password policy problem (ex: the user already exists)
+      echo "$error"
+      return 1
     fi
 
-    read -sp "Type the super admin password: " database_password
-    database_password=${database_password}
-    if [ "$database_password" == "" ]; then
-      printf "[${red}${icon_ko}${nocolor}] Database super admin password is required.\n"
-      exit 1
-    fi
+    echo "$error"
+    [ "$attempt" -lt "$password_attempts" ] || return 1
+    attempt=$((attempt + 1))
+    waiting "The password was rejected, try with another one."
+  done
+}
 
-    sql="create database if not exists $database_name;"
-    if [ "$action_type" == "delete" ]; then
-      sql="drop database $database_name;"
-    fi
+# create or delete the database and its user
+manage_database() {
+  local answer name user_name sql
 
-    printf "\nMysql log start: ----------------------------------------------------------------\n"
-    #create/delete the database
-    if ! mysql -h $database_host -P $database_port -u$database_user -p$database_password -e "$sql"; then
-      printf "Mysql log end: ----------------------------------------------------------\n"
-      printf "[${red}${icon_ko}${nocolor}] Database errors. Solve this log errors messages.\n"
-      exit 1
-    fi
+  command -v mariadb &> /dev/null || check_required_package mysql
 
-    #check if the database exists
-    database_check=$(mysql -h $database_host -P $database_port -u$database_user -p$database_password -e "SHOW DATABASES" | grep -Fo $database_name)
-    printf "Mysql log end: ------------------------------------------------------------------\n"
-    if [ "$action_type" == "delete" ]; then
-      if [ "$database_check" != "$database_name" ]; then
-        printf "[${green}${icon_ok}${nocolor}] Good, database deleted with success. Now...\n"
-      else
-        printf "[${red}${icon_ko}${nocolor}] Error, database not deleted. Now...\n"
-      fi
+  ask name "Type the database name: "
+  [ -n "$name" ] || die "Database name is required."
+  [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "Database name can contain only letters, numbers, _ and -."
+
+  ask database_host "Type the database host (leave empty for localhost): "
+  database_host=${database_host:-localhost}
+  [[ "$database_host" =~ ^[A-Za-z0-9_.:%-]+$ ]] || die "Invalid database host."
+
+  ask database_port "Type the database port (leave empty for 3306): "
+  database_port=${database_port:-3306}
+  [[ "$database_port" =~ ^[0-9]+$ ]] || die "Invalid database port."
+
+  ask database_user "Type the super admin username: "
+  [ -n "$database_user" ] || die "Database super admin username is required."
+
+  ask database_password "Type the super admin password: " -s
+  [ -n "$database_password" ] || die "Database super admin password is required."
+
+  sql="create database if not exists \`$name\`;"
+  if [ "$action_type" == "delete" ]; then
+    sql="drop database \`$name\`;"
+  fi
+
+  run_sql "$sql" || die "Database errors. Solve this log errors messages."
+
+  if [ "$action_type" == "delete" ]; then
+    if database_exists "$name"; then
+      ko "Error, database not deleted. Now..."
     else
-      if [ "$database_check" == "$database_name" ]; then
-        printf "[${green}${icon_ok}${nocolor}] Good, database created with success. Now...\n"
-      else
-        printf "[${red}${icon_ko}${nocolor}] Error, database not created. Now...\n"
-      fi
+      ok "Good, database deleted with success. Now..."
     fi
+  else
+    database_exists "$name" || die "Error, database not created."
+    ok "Good, database created with success. Now..."
+  fi
 
-		#create/delete database user
-		echo ""
-		printf "${yellow}${icon_wait}${nocolor} Do you want to ${green}$action_type${nocolor} an user for database: ${yellow}$database_name${nocolor}?\n"
-		echo ""
-		PS3="Type 1 or 2: "
-		actions=("Yes" "No")
-		select action in "${actions[@]}"; do
-  		case $action in
-  			"Yes")
+  echo ""
+  waiting "Do you want to ${green}$action_type${nocolor} an user for database: ${yellow}$name${nocolor}?"
+  echo ""
+  choose answer "Type 1 or 2: " "Yes" "No"
+  [ "$answer" == "Yes" ] || return 0
 
-    			read -p "Type a name for the user: " database_user_name
-    			database_user_name=${database_user_name}
+  ask user_name "Type a name for the user: "
+  [[ "$user_name" =~ ^[A-Za-z0-9_.-]+$ ]] || die "The user name can contain only letters, numbers, _ . and -."
 
-    			if [ "$action_type" == "delete" ]; then
-      			sql="drop user '$database_user_name'@'$database_host';"
-    			else
-						read -sp "Type a strong password for this user: " database_user_password
-    				database_user_password=${database_user_password}
-    				sql="create user '$database_user_name'@'$database_host' identified by '$database_user_password';"
-          fi
+  if [ "$action_type" == "delete" ]; then
+    run_sql "drop user '$user_name'@'$database_host';" ||
+      die "Database user errors. Solve this log errors messages."
+    if database_user_exists "$user_name"; then
+      ko "Error, database user not deleted. Now..."
+    else
+      ok "Good, database user deleted with success. Now..."
+    fi
+    return 0
+  fi
 
-    			printf "\nMysql log start: ----------------------------------------------------------------\n"
-    			#create/delete the user
-   				if ! mysql -h $database_host -P $database_port -u$database_user -p$database_password -e "$sql"; then
-      			printf "Mysql log end: ----------------------------------------------------------\n"
-      			printf "[${red}${icon_ko}${nocolor}] Database user errors. Solve this log errors messages.\n"
-      			exit 1
-    			fi
+  create_database_user "$user_name" ||
+    die "Database user errors. Solve this log errors messages."
+  database_user_exists "$user_name" || die "Error, database user not created."
+  ok "Good, database user created with success. Now..."
 
-    			#check if the user exists
-    			database_user_check=$(mysql -h $database_host -P $database_port -u$database_user -p$database_password -e "select user from mysql.user;" | grep -Fo $database_user_name)
-    			printf "Mysql log end: ------------------------------------------------------------------\n"
-    			if [ "$action_type" == "delete" ]; then
-      			if [ "$database_user_check" != "$database_user_name" ]; then
-        			printf "[${green}${icon_ok}${nocolor}] Good, database user deleted with success. Now...\n"
-      			else
-        			printf "[${red}${icon_ko}${nocolor}] Error, database user not deleted. Now...\n"
-      			fi
-    			else
-      			if [ "$database_user_check" == "$database_user_name" ]; then
-        			printf "[${green}${icon_ok}${nocolor}] Good, database user created with success. Now...\n"
-							#grant the privileges to database
-							printf "\nMysql log start: ----------------------------------------------------------------\n"
-							if ! mysql -h $database_host -P $database_port -u$database_user -p$database_password -e "Grant all privileges on $database_name.* to '$database_user_name'@'$database_host';"; then
-								printf "\nMysql log end: ----------------------------------------------------------------\n"
-								printf "[${red}${icon_ko}${nocolor}] Failed granting privileges."
-								exit 1
-							fi
-							printf "\nMysql log end: ----------------------------------------------------------------\n"
-							#flush privileges
-							mysql -h $database_host -P $database_port -u$database_user -p$database_password -e "flush privileges;"
-      				printf "[${green}${icon_ok}${nocolor}] Privileges granted. Now...\n"
-						else
-        			printf "[${red}${icon_ko}${nocolor}] Error, database user not created. Now...\n"
-      			fi
-    			fi
-    			break
-    			;;
-  			"No")
-    			break
-    			;;
-  			*) printf "[${red}${icon_ko}${nocolor}] $REPLY isn't a valid option. Try again\n" ;;
-  		esac
-		done
-    break
-    ;;
-  "No")
-    break
-    ;;
-  *) printf "[${red}${icon_ko}${nocolor}] $REPLY isn't a valid option. Try again\n" ;;
-  esac
-done
+  # _ is a wildcard in the database name of a grant statement
+  run_sql "grant all privileges on \`${name//_/\\_}\`.* to '$user_name'@'$database_host';" ||
+    die "Failed granting privileges."
+  run_sql "flush privileges;"
+  ok "Privileges granted. Now..."
+}
 
-#########################################################
+#############################################################
 # Delete the virtual host
-#########################################################
-if [ "$action_type" = "delete" ]; then
+#############################################################
+delete_virtual_host() {
+  local conf="$vhost_dir/$domain.conf"
+  local version="" pool_file=""
 
-  printf "\n${yellow}${icon_wait}${nocolor} Deleting virtual host...\n"
+  echo ""
+  waiting "Deleting virtual host..."
 
-  #check if exists the virtual host
-  if [ ! -d /var/www/"$domain" ]; then
-    printf "[${red}${icon_ko}${nocolor}] Sorry, but this virtual host doesn't exists.\n"
-    exit 1
+  [ -L "$www_dir/$domain" ] || [ -d "$www_dir/$domain" ] ||
+    die "Sorry, but this virtual host doesn't exists."
+
+  # delete the www directory
+  sudo rm -r "${www_dir:?}/${domain:?}" > /dev/null 2>&1
+  ok "Symbolic link deleted from /var/www"
+
+  # delete mkcert certificates
+  if [ "development" == "$environment_type" ]; then
+    rm -f "${path}${domain}"*.pem
+    ok "mkcert certificates deleted."
   fi
 
-  #delete the www directory
-  sudo rm -r /var/www/$domain > /dev/null 2>&1
-  printf "[${green}${icon_ok}${nocolor}] Symbolic link deleted from /var/www\n"
-
-	#delete mkcert certificates
-	if [ "development" == "$environment_type" ]; then
-		cd $path
-		rm ${domain}*.pem
-		printf "[${green}${icon_ok}${nocolor}] mkcert certificates deleted.\n"
-	fi
-	
-	#delete the fpm pool config file if exists
-	fpm_php_version=$(sudo awk '/proxy:unix:/ { print $2}' /etc/apache2/sites-enabled/$domain.conf | grep -o '[0-9].[0-9]\+' | tail -n 1)
-	if [ -f "/etc/php/$fpm_php_version/fpm/pool.d/$fastcgi_pool_name.conf" ]; then
-		sudo rm /etc/php/$fpm_php_version/fpm/pool.d/$fastcgi_pool_name.conf
-		printf "[${green}${icon_ok}${nocolor}] FastCGI pool config file deleted\n"
-		sudo systemctl restart php${fpm_php_version}-fpm.service > /dev/null 2>&1
-  	printf "[${green}${icon_ok}${nocolor}] php${fpm_php_version}-fpm.service reloaded!\n"
-	fi 
-
-  #disable the apache site
-  sudo rm /etc/apache2/sites-available/$domain.conf
-  sudo rm /etc/apache2/sites-enabled/$domain.conf
-  printf "[${green}${icon_ok}${nocolor}] Apache conf files deleted\n"
-
-  #restart apache
-  sudo service apache2 restart > /dev/null 2>&1
-  printf "[${green}${icon_ok}${nocolor}] Apache reloaded!\n"
-
-  #clear the hosts file
-  sudo sed -i "/$hosts_domain/d" /etc/hosts
-  printf "[${green}${icon_ok}${nocolor}] website deleted from /etc/hosts!\n\n\n"
-
-  #if exists fail2ban reload
-  if command -v fail2ban-client &>/dev/null; then
-    sudo fail2ban-client restart
-    sudo systemctl restart fail2ban.service
-    printf "[${green}${icon_ok}${nocolor}] fail2ban restarted!\n\n\n"
-  fi
-
-  #print the final message
-  printf "[${green}${icon_rocket}${nocolor}] You have controlled your fear. Now, release your anger. Only your hatred can destroy me. Virtual host destroyed!\n"
-
-  exit 1
-fi
-
-#################################################
-# Create the virtual host			#
-#################################################
-echo "***************************"
-echo "* 4. PHP-FPM"
-echo "***************************"
-echo ""
-PS3="Do you want to use PHP-FPM (FastCGI Process Manager)?: "
-actions=("Yes" "No")
-select action in "${actions[@]}"; do
-  case $action in
-  "Yes")
-    printf "${yellow}${icon_wait}${nocolor} Choose the php-fpm version to use:\n"
-    echo ""
-    #choose the php-fpm versions
-    PS3='Type the choice number: '
-    # get all php-fpm installed
-    php_versions=($(dpkg --get-selections | grep -ohE "php*.*-fpm" | grep -oe '\([0-9.]*\)'))
-    if [ ${#php_versions[@]} -eq 0 ]; then
-      printf "[${red}${icon_ko}${nocolor}] Sorry, but php-fpm is required. Install it with ${green}sudo apt install php${nocolor}x.x${green}-fpm\n"
-      exit 1
+  # delete the fpm pool config file if exists
+  if sudo grep -q "proxy:unix:" "$conf" 2>/dev/null; then
+    if [ "$platform" == "debian" ]; then
+      version=$(sudo awk '/proxy:unix:/ { print $2}' "$conf" | grep -oE '[0-9]+\.[0-9]+' | tail -n 1)
     fi
-    # current php -v
-    php_current_version=($(php -v | grep PHP | awk '{print $2}' | head -1 | grep -oE "[0-9]+[.][0-9]"))
+    pool_file="$(fpm_pool_dir "$version")/$fastcgi_pool_name.conf"
+  fi
+  if [ -n "$pool_file" ] && [ -f "$pool_file" ]; then
+    sudo rm "$pool_file"
+    ok "FastCGI pool config file deleted"
+    sudo systemctl restart "$(fpm_service "$version").service" > /dev/null 2>&1 &&
+      ok "$(fpm_service "$version").service reloaded!"
+  fi
 
-    # user selected version
-    select php_version in "${php_versions[@]}"; do
-      if ! [ "$REPLY" -eq "$REPLY" ] 2>/dev/null; then
-        printf "[${red}${icon_ko}${nocolor}] $REPLY must be an integear. Try again\n"
-        exit 1
-      fi
-      if [ $REPLY -eq 0 ] || [ $REPLY -gt ${#php_versions[@]} ]; then
-        printf "[${red}${icon_ko}${nocolor}] $REPLY isn't a valid option. Try again\n"
-        exit 1
-      fi
-      
-      #check if exists fast cgi module for debian or ubuntu
-      if [ -n "$(sudo ls /etc/apache2/mods-enabled/ | grep fcgid.conf)" ]; then
-        #config for apache fcgid module (in debian)
-        fastcgi=$(cat <<EOF
+  # disable the apache site
+  [ "$platform" != "debian" ] || sudo rm -f "$apache_dir/sites-enabled/$domain.conf"
+  sudo rm -f "$conf"
+  ok "Apache conf files deleted"
+
+  # delete the let's encrypt certificate, after the apache conf that uses it
+  if [ "production" == "$environment_type" ]; then
+    delete_certbot_certificate
+  fi
+
+  restart_apache
+
+  remove_from_hosts "$domain"
+  ok "website deleted from /etc/hosts!"
+
+  restart_fail2ban
+
+  printf '\n[%b] %s\n' "${green}${icon_rocket}${nocolor}" "You have controlled your fear. Now, release your anger. Only your hatred can destroy me. Virtual host destroyed!"
+}
+
+delete_certbot_certificate() {
+  if ! sudo test -f "$letsencrypt_dir/renewal/$domain.conf"; then
+    ok "No let's encrypt certificate to delete."
+    return 0
+  fi
+  if ! command -v certbot &>/dev/null; then
+    ko "certbot not found, the certificate for $domain has not been deleted."
+    return 0
+  fi
+  if sudo certbot delete --cert-name "$domain" --non-interactive; then
+    ok "Let's encrypt certificate deleted."
+  else
+    ko "Certificate not deleted. Run ${green}sudo certbot delete --cert-name $domain${nocolor}"
+  fi
+}
+
+#############################################################
+# PHP-FPM
+#############################################################
+setup_php_fpm() {
+  local answer="Yes" php_version="" versions
+
+  # without mod_php, arch would send the php sources to the browser: fpm is mandatory
+  if [ "$platform" == "arch" ] && ! apache_module_enabled php; then
+    ok "PHP-FPM will be used to run PHP."
+  else
+    choose answer "Do you want to use PHP-FPM (FastCGI Process Manager)?: " "Yes" "No"
+  fi
+  if [ "$answer" == "No" ]; then
+    ok "Good, PHP-FPM will not be used."
+    return 0
+  fi
+
+  if [ "$platform" == "debian" ]; then
+    mapfile -t versions < <(get_fpm_versions)
+    [ ${#versions[@]} -gt 0 ] ||
+      die "Sorry, but php-fpm is required. Install it with ${green}sudo apt install php${nocolor}x.x${green}-fpm"
+
+    waiting "Choose the php-fpm version to use:"
+    echo ""
+    choose php_version "Type the choice number: " "${versions[@]}"
+  fi
+
+  local proxy_handler
+  proxy_handler=$(cat <<EOF
   <FilesMatch \.php$>
-    SetHandler "proxy:unix:/run/php/php${php_version}-${fastcgi_pool_name}-fpm.sock|fcgi://localhost"
+    SetHandler "proxy:unix:$(fpm_socket "$php_version" "$fastcgi_pool_name")|fcgi://localhost"
   </FilesMatch>
 EOF
 )
-        fastcgi_ssl=$fastcgi
-        
-        #create the fpm pool config file for this website
-        create_fastcgi_pool $php_version $fastcgi_pool_name
-        
-      elif [ -n "$(sudo ls /etc/apache2/mods-enabled/ | grep fastcgi.conf)" ]; then
-        #config for fastcgi (in ubuntu)
-        fastcgi=$(cat <<EOF
+
+  # check which fast cgi module is enabled
+  local mods="$apache_dir/mods-enabled"
+  if [ -e "$mods/fcgid.conf" ] || { [ ! -e "$mods/fastcgi.conf" ] && apache_module_enabled proxy_fcgi; }; then
+    fastcgi=$proxy_handler
+    fastcgi_ssl=$fastcgi
+    create_fastcgi_pool "$php_version" "$fastcgi_pool_name"
+  elif [ -e "$mods/fastcgi.conf" ]; then
+    # config for fastcgi (in ubuntu)
+    fastcgi=$(cat <<EOF
   <IfModule mod_fastcgi.c>
     <FilesMatch ".+\.ph(p[345]?|t|tml)$">
       SetHandler php${php_version//./}-fcgi-www
     </FilesMatch>
-  </IfModule> 
+  </IfModule>
 EOF
 )
-        fastcgi_ssl=$(cat <<EOF
+    fastcgi_ssl=$(cat <<EOF
   <FilesMatch "\.(cgi|shtml|phtml|php)$">
     SSLOptions +StdEnvVars
   </FilesMatch>
-  
+
   <Directory /usr/lib/cgi-bin>
     SSLOptions +StdEnvVars
   </Directory>
 
-  $fastcgi
+$fastcgi
 EOF
 )
-      else
-        printf "[${red}${icon_ko}${nocolor}] Sorry, but the fastcgi module is required. Install it before.\n"
-        exit 1
-      fi
-      break
-    done
-    printf "[${green}${icon_ok}${nocolor}] Good, PHP-FPM will be used.\n"
-    break
-    ;;
-  "No")
-    printf "[${green}${icon_ok}${nocolor}] Good, PHP-FPM will not be used.\n"
-    break
-    ;;
-  *) printf "${red}${icon_ko}${nocolor} $REPLY isn't a valid option. Try again\n" ;;
-  esac
-done
-
-#check if directory exists
-if [ ! -d "$path" ]; then
-  printf "[${red}${icon_ko}${nocolor}] the $path directory doesn't exists!\n"
-  exit 1
-fi
-
-#go into directory
-cd $path
-
-#check the log directory and create if not exists
-if [ ! -d "$path"log ]; then
-  mkdir "$path"log
-  printf "[${green}${icon_ok}${nocolor}] Log directory created.\n"
-fi
-
-# check the public_dir and create if not exists
-if [ ! -d "${path}${public_dir}" ]; then
-  mkdir -p "${path}${public_dir}"
-  printf "[${green}${icon_ok}${nocolor}] $public_dir directory created.\n"
-fi
+  else
+    die "Sorry, but the fastcgi module is required. Enable the ${green}proxy_fcgi${nocolor} apache module."
+  fi
+  ok "Good, PHP-FPM will be used."
+}
 
 #############################################################
-# INSTALL APPLICATION
+# Applications
 #############################################################
-echo ""
-echo "*************************"
-echo "* 5. INSTALL APPLICATION"
-echo "*************************"
-echo ""
-sudo printf "${yellow}${icon_wait}${nocolor} Do you want to install an Application?\n"
-echo ""
-ssl_support=''
-PS3="Type the number with your choise: "
-actions=("Wordpress" "Prestashop" "Laravel" "No")
-select action in "${actions[@]}"; do
-  case $action in
-  "Wordpress")
-    
-    check_required_package wget
-    check_required_package tar
+install_wordpress() {
+  local archive="latest-it_IT.tar.gz"
 
-		#download wordpress
-		wordpress_archive="latest-it_IT.tar.gz"
-		wordpress_url="https://it.wordpress.org/$wordpress_archive"
-		printf "[${yellow}${icon_wait}${nocolor}] Fetching Wordpress...\n"
-		wget -O "$wordpress_archive" "$wordpress_url" > /dev/null 2>&1
-  	printf "[${green}${icon_ok}${nocolor}] Wordpress downloaded. Extracting tar archive...\n"
-		tar xf $wordpress_archive
-		rm $wordpress_archive
-		mv wordpress/* $public_dir
-		rm -r wordpress
-		get_user_ini > $public_dir/.user.ini	
-		printf "[${green}${icon_ok}${nocolor}] Wordpress ready to install!\n"
-    break
-    ;;
-  "Prestashop")
-    
-    check_required_package wget
-    check_required_package unzip
+  check_required_package wget
+  check_required_package tar
 
-    # user can download latest prestashop release or choose a custom release
-    prestashop_release_to_fetch=$(wget -q -O - "https://api.github.com/repos/prestashop/prestashop/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-    printf "${yellow}${icon_wait}${nocolor} Which Prestashop release do you want?\n"
-    PS3="Type the number with your choise: "
-    prestashop_which_release=("Latest" "Custom")
-    select prestashop_which_release_choosed in "${prestashop_which_release[@]}"; do
-      case $prestashop_which_release_choosed in
-        "Custom")
-          prestashop_releases=$(wget -q -O - "https://api.github.com/repos/prestashop/prestashop/releases" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-          readarray -t prestashop_all_releases <<< $prestashop_releases
-          PS3="Type the number with your choise: "
-          select prestashop_release in "${prestashop_all_releases[@]}"; do
-            if ! [ "$REPLY" -eq "$REPLY" ] 2>/dev/null; then
-              printf "[${red}${icon_ko}${nocolor}] $REPLY must be an integear. Try again\n"
-              exit 1
-            fi
-            if [ $REPLY -eq 0 ] || [ $REPLY -gt ${#prestashop_all_releases[@]} ]; then
-              printf "[${red}${icon_ko}${nocolor}] $REPLY isn't a valid option. Try again\n"
-              exit 1
-            fi
-            prestashop_release_to_fetch=$prestashop_release
-            printf "[${green}${icon_ok}${nocolor}] Good, Prestashop release $prestashop_release_to_fetch will be installed.\n"
-            break
-          done
-          break
-          ;;
-        "Latest")
-          printf "[${green}${icon_ok}${nocolor}] Good, Prestashop release $prestashop_release_to_fetch will be installed.\n"
-          break
-          ;;
-        *) printf "[${red}${icon_ko}${nocolor}] $REPLY isn't a valid option. Try again\n" ;;
-      esac
-    done
+  waiting "Fetching Wordpress..."
+  wget -O "$archive" "https://it.wordpress.org/$archive" > /dev/null 2>&1 ||
+    die "Wordpress download failed."
+  ok "Wordpress downloaded. Extracting tar archive..."
+  tar xf "$archive" || die "Wordpress extraction failed."
+  rm "$archive"
+  cp -a wordpress/. "$public_dir/" && rm -r wordpress
+  get_user_ini > "$public_dir/.user.ini"
+  ok "Wordpress ready to install!"
+}
 
-    #choose between production or development prestashop version
-    prestashop_git_archive="${prestashop_release_to_fetch}.zip"
-    prestashop_git_url="https://github.com/PrestaShop/PrestaShop/archive/refs/tags/$prestashop_git_archive"
+install_prestashop() {
+  local release which_release releases version archive url git_archive git_url status
 
-    printf "${yellow}${icon_wait}${nocolor} Which Prestashop version do you want?\n"
-    PS3="Type the number with your choise: "
-    prestashop_versions=("Development" "Production")
-    select prestashop_version in "${prestashop_versions[@]}"; do
-      case $prestashop_version in
-        "Development")
-          prestashop_archive=$prestashop_git_archive
-          prestashop_url=$prestashop_git_url
-          break
-          ;;
-        "Production")
-          prestashop_archive="prestashop_${prestashop_release_to_fetch}.zip"
-          prestashop_url="https://www.prestashop.com/it/system/files/ps_releases/$prestashop_archive"
-          break
-          ;;
-        *) printf "[${red}${icon_ko}${nocolor}] $REPLY isn't a valid option. Try again\n" ;;
-      esac
-    done
+  check_required_package wget
+  check_required_package unzip
 
-    # validate archive zip download link
-    prestashop_url_status_code=$(get_http_status_code $prestashop_url)
-    if [ $prestashop_url_status_code -ne 200 ]; then
-      printf "[${yellow}${icon_wait}${nocolor}] Sorry but $prestashop_url return the status code $prestashop_url_status_code. I will try to download from github.\n"
-      prestashop_archive=$prestashop_git_archive
-      prestashop_url=$prestashop_git_url
-      prestashop_url_status_code=$(get_http_status_code $prestashop_url)
-      if [ $prestashop_url_status_code -ne 200 ]; then
-        printf "[${red}${icon_ko}${nocolor}] Sorry but $prestashop_url return the status code $prestashop_url_status_code. Try with another prestashop relase or download it manually.\n"
-        exit 1
-      fi
-    fi
+  # user can download latest prestashop release or choose a custom release
+  local api="https://api.github.com/repos/prestashop/prestashop/releases"
+  waiting "Which Prestashop release do you want?"
+  choose which_release "Type the number with your choise: " "Latest" "Custom"
+  if [ "$which_release" == "Custom" ]; then
+    mapfile -t releases < <(get_github_tags "$api")
+    [ ${#releases[@]} -gt 0 ] || die "Cannot read the Prestashop releases from GitHub."
+    choose release "Type the number with your choise: " "${releases[@]}"
+  else
+    release=$(get_github_tags "$api/latest")
+    [ -n "$release" ] || die "Cannot read the latest Prestashop release from GitHub."
+  fi
+  ok "Good, Prestashop release $release will be installed."
 
-    printf "[${yellow}${icon_wait}${nocolor}] Fetching Prestashop version $prestashop_release_to_fetch...\n"
-    wget -O "$prestashop_archive" "$prestashop_url" > /dev/null 2>&1
-  	printf "[${green}${icon_ok}${nocolor}] Prestashop downloaded. Extracting zip archive...\n"
-		unzip $prestashop_archive -d $public_dir > /dev/null 2>&1
-    rm $prestashop_archive
-    #the development archive include main directory PrestaShop-xxx, unzip extraction leave this dir inside public_dir
-    #fix this problem moving main directory to path, remove old public_dir and rename Prestashop-xxx to public_dir
-    if [ "${prestashop_release_to_fetch}.zip" == "$prestashop_archive" ]; then
-     mv "${public_dir}/PrestaShop-${prestashop_release_to_fetch}" $path
-     rm -r $public_dir
-     mv "${path}PrestaShop-${prestashop_release_to_fetch}" "${path}$public_dir"
-    fi
-		get_user_ini > $public_dir/.user.ini	
-		sudo chmod -R ug+w $public_dir
-    printf "[${green}${icon_ok}${nocolor}] Prestashop ready to install!\n"
-    break
-    ;;
-	"Laravel")
-		
-    check_required_package composer
-		
-    #create laravel
-		printf "[${yellow}${icon_wait}${nocolor}] Installing Laravel...\n"
-		composer create-project laravel/laravel webapp > /dev/null 2>&1
-		#remove public_dir and change to laravel public
-		rm -r $public_dir
-		public_dir="webapp/public"
-		get_user_ini > ${path}${public_dir}/.user.ini
-		#set correct permissions
-		sudo chown -R $USER:www-data "${path}webapp"
-		sudo chmod -R ug+w "${path}webapp/storage"
-		printf "[${green}${icon_ok}${nocolor}] Laravel installed!\n"
-				
-		break
-		;;
-  "No")
-    break
-    ;;
-  *) printf "[${red}${icon_ko}${nocolor}] $REPLY isn't a valid option. Try again\n" ;;
+  # choose between production or development prestashop version
+  git_archive="${release}.zip"
+  git_url="https://github.com/PrestaShop/PrestaShop/archive/refs/tags/$git_archive"
+
+  waiting "Which Prestashop version do you want?"
+  choose version "Type the number with your choise: " "Development" "Production"
+  if [ "$version" == "Development" ]; then
+    archive=$git_archive
+    url=$git_url
+  else
+    archive="prestashop_${release}.zip"
+    url="https://www.prestashop.com/it/system/files/ps_releases/$archive"
+  fi
+
+  # validate archive zip download link
+  status=$(get_http_status_code "$url")
+  if [ "$status" != "200" ]; then
+    waiting "Sorry but $url return the status code ${status:-unknown}. I will try to download from github."
+    archive=$git_archive
+    url=$git_url
+    status=$(get_http_status_code "$url")
+    [ "$status" == "200" ] ||
+      die "Sorry but $url return the status code ${status:-unknown}. Try with another prestashop relase or download it manually."
+  fi
+
+  waiting "Fetching Prestashop version $release..."
+  wget -O "$archive" "$url" > /dev/null 2>&1 || die "Prestashop download failed."
+  ok "Prestashop downloaded. Extracting zip archive..."
+  unzip -o "$archive" -d "$public_dir" > /dev/null 2>&1 || die "Prestashop extraction failed."
+  rm "$archive"
+  # the development archive includes a main directory PrestaShop-xxx: move its content up
+  if [ -d "$public_dir/PrestaShop-$release" ]; then
+    cp -a "$public_dir/PrestaShop-$release/." "$public_dir/" && rm -r "${public_dir:?}/PrestaShop-$release"
+  fi
+  get_user_ini > "$public_dir/.user.ini"
+  sudo chmod -R ug+w "$public_dir"
+  ok "Prestashop ready to install!"
+}
+
+install_laravel() {
+  check_required_package composer
+
+  waiting "Installing Laravel..."
+  composer create-project laravel/laravel webapp > /dev/null 2>&1 ||
+    die "Laravel installation failed. Run ${green}composer create-project laravel/laravel webapp${nocolor} to see why."
+  # use the laravel public directory. The old one is removed only if empty.
+  rmdir "$public_dir" 2>/dev/null
+  public_dir="webapp/public"
+  get_user_ini > "${path}${public_dir}/.user.ini"
+  # set correct permissions
+  sudo chown -R "${USER:-$(id -un)}:$web_user" "${path}webapp"
+  sudo chmod -R ug+w "${path}webapp/storage"
+  ok "Laravel installed!"
+}
+
+install_application() {
+  local application
+
+  choose application "Type the number with your choise: " "Wordpress" "Prestashop" "Laravel" "No"
+  case $application in
+    "Wordpress") install_wordpress ;;
+    "Prestashop") install_prestashop ;;
+    "Laravel") install_laravel ;;
   esac
-done
-
-# check if there is files inside website directory
-if [ -z "$(ls -A "${path}${public_dir}")" ]; then
-  #create an index file
-  echo "<?php phpinfo();" >> "${path}${public_dir}/index.php"
-					get_user_ini > ${path}${public_dir}/.user.ini
-fi
+}
 
 #############################################################
 # SSL certificate
 #############################################################
-echo ""
-echo "*************************"
-echo "* 6. SSL CERTIFICATE"
-echo "*************************"
-echo ""
-sudo printf "${yellow}${icon_wait}${nocolor} Do you want to add an SSL Certificate to ${green}$domain${nocolor}?\n"
-echo ""
-ssl_support=''
-PS3="Type 1 or 2: "
-actions=("yes" "no")
-select action in "${actions[@]}"; do
-  case $action in
-  "yes")
-    # Check package dependencies
-    cert_package="mkcert"
-    if [ "production" == "$environment_type" ]; then
-      cert_package="certbot"
+# debian already grants access to /var/www, the other platforms don't
+directory_block() {
+  [ "$platform" != "debian" ] || return 0
+cat <<EOF
+  <Directory /var/www/$domain/$public_dir>
+    Options FollowSymLinks
+    Require all granted
+    DirectoryIndex index.php index.html
+  </Directory>
+EOF
+}
+
+# print the :443 virtual host with the given certificate and key
+ssl_virtual_host() {
+cat <<EOF
+<IfModule mod_ssl.c>
+  <VirtualHost _default_:443>
+    ServerName $domain
+    ServerAlias $server_alias
+    DocumentRoot /var/www/$domain/$public_dir
+    ErrorLog /var/www/$domain/log/error.log
+    CustomLog /var/www/$domain/log/access.log combined
+
+    SSLEngine on
+    SSLCertificateFile $1
+    SSLCertificateKeyFile $2
+
+$(directory_block)
+$fastcgi_ssl
+  </VirtualHost>
+</IfModule>
+EOF
+}
+
+setup_ssl() {
+  local answer certificate_file certificate_keyfile
+
+  choose answer "Type 1 or 2: " "yes" "no"
+  [ "$answer" == "yes" ] || return 0
+
+  local cert_package="mkcert"
+  if [ "production" == "$environment_type" ]; then
+    cert_package="certbot"
+  fi
+  check_required_package "$cert_package"
+
+  # check if ssl mod is enabled
+  apache_module_enabled ssl ||
+    die "Enable the SSL module of Apache (./install.sh does it)."
+
+  # on failure the virtual host is created anyway, without https
+  if [ "development" == "$environment_type" ]; then
+    # shellcheck disable=SC2086
+    if ! mkcert $hosts_domain >/dev/null 2>&1; then
+      ko "mkcert failed. The virtual host will be created without SSL."
+      return 0
     fi
+    # check the .pem filenames (sometimes mkcert create file with ...+1.pem)
+    certificate_file=$(find "$path" -maxdepth 1 -name "${domain}*.pem" -not -name "${domain}*-key.pem" -printf '%f\n' | sort -V | tail -n 1)
+    certificate_keyfile=$(find "$path" -maxdepth 1 -name "${domain}*-key.pem" -printf '%f\n' | sort -V | tail -n 1)
+    ssl_support=$(ssl_virtual_host "/var/www/$domain/$certificate_file" "/var/www/$domain/$certificate_keyfile")
+  else
+    if ! sudo certbot certonly --cert-name "$domain" -d "$certbot_domains" --pre-hook "systemctl stop $apache_service.service" --post-hook "systemctl start $apache_service.service"; then
+      ko "certbot failed. The virtual host will be created without SSL."
+      return 0
+    fi
+    ssl_support=$(ssl_virtual_host "/etc/letsencrypt/live/$domain/fullchain.pem" "/etc/letsencrypt/live/$domain/privkey.pem")
+  fi
+  ok "SSL Certificate created with success!"
+  website_url="https://$domain/"
+}
 
-    check_required_package $cert_package
-
-    # check if ssl mod is enabled
-    if [ ! -f "/etc/apache2/mods-enabled/ssl.load" ]; then
-      printf "[${red}${icon_ko}${nocolor}] Enable SSL on Apache2 with ${green}sudo a2enmod ssl\n"
+# a hardened apache service (ex: Arch) can't see /home: with the website
+# logs in there it would not even start, taking down every other website
+check_home_access() {
+  [[ "$1" == /home/* || "$1" == /root/* ]] || return 0
+  case $(systemctl show -p ProtectHome --value "$apache_service" 2>/dev/null) in
+    yes|read-only|tmpfs)
+      ko "The $apache_service service can't access /home (systemd ProtectHome)."
+      echo "Move the website outside /home (ex: /srv/www), or allow the access:"
+      echo "  sudo systemctl edit $apache_service     add the lines [Service] and ProtectHome=false"
+      echo "  sudo systemctl restart $apache_service"
       exit 1
-    fi
-
-    #create the ssl certificate
-    if [ "development" == "$environment_type" ]; then
-      mkcert $hosts_domain >/dev/null 2>&1
-			
-			#check the .pem filenames (sometimes mkcert create file with ...+1.pem
-			certificate_file=$(basename $(find $path -name "${domain}*.pem" -not -name "${domain}*-key.pem"))
-			certificate_keyfile=$(basename $(find $path -name "${domain}*-key.pem"))
-			
-			ssl_support=$(cat <<EOF
-<IfModule mod_ssl.c>
-  <VirtualHost _default_:443>
-    ServerName $domain
-    ServerAlias $server_alias
-    DocumentRoot /var/www/$domain/$public_dir
-    ErrorLog /var/www/$domain/log/error.log
-    CustomLog /var/www/$domain/log/access.log combined
-    
-    SSLEngine on
-    SSLCertificateFile /var/www/$domain/$certificate_file
-    SSLCertificateKeyFile /var/www/$domain/$certificate_keyfile
-
-$fastcgi_ssl
-  </VirtualHost>
-</IfModule>
-EOF
-)
-    else
-      sudo certbot certonly --cert-name $domain -d $certbot_domains --pre-hook "systemctl stop apache2.service" --post-hook "systemctl start apache2.service"
-      ssl_support=$(cat <<EOF
-<IfModule mod_ssl.c>
-  <VirtualHost _default_:443>
-    ServerName $domain
-    ServerAlias $server_alias
-    DocumentRoot /var/www/$domain/$public_dir
-    ErrorLog /var/www/$domain/log/error.log
-    CustomLog /var/www/$domain/log/access.log combined
-
-    SSLEngine on
-    SSLCertificateFile /etc/letsencrypt/live/$domain/fullchain.pem
-    SSLCertificateKeyFile /etc/letsencrypt/live/$domain/privkey.pem
-
-$fastcgi_ssl
-  </VirtualHost>
-</IfModule>
-EOF
-)
-    fi
-    printf "[${green}${icon_ok}${nocolor}] SSL Certificate created with success!\n"
-    website_url="https://$domain/"
-    break
-    ;;
-  "no")
-    break
-    ;;
-  *) printf "[${red}${icon_ko}${nocolor}] $REPLY isn't a valid option. Try again\n" ;;
+      ;;
   esac
-done
+}
 
-#set the directory permissions
-sudo chown -R www-data:www-data ${path}${public_dir}
-sudo chmod -R g+w ${path}${public_dir}
-printf "[${green}${icon_ok}${nocolor}] Permissions setted to public directory!\n"
+#############################################################
+# SELinux (Fedora, RHEL): label the files apache has to use
+#############################################################
+set_selinux_context() {
+  command -v selinuxenabled &>/dev/null && selinuxenabled || return 0
+  # one message for any of the three failures
+  # shellcheck disable=SC2015
+  sudo chcon -R -t httpd_sys_content_t "$path" &&
+    sudo chcon -R -t httpd_sys_rw_content_t "${path}${public_dir}" &&
+    sudo chcon -R -t httpd_log_t "${path}log" ||
+    ko "SELinux labels not set, apache may not be able to read the website."
+  if [[ "$path" == /home/* ]]; then
+    ko "SELinux: to serve a website from /home run ${green}sudo setsebool -P httpd_enable_homedirs on${nocolor}"
+  fi
+}
 
-#create the symbolic link to www
-sudo ln -s $(readlink -f "$path") /var/www/$domain
-printf "[${green}${icon_ok}${nocolor}] Symbolic link created into /var/www\n"
+#############################################################
+# Create the virtual host
+#############################################################
+create_virtual_host() {
+  local conf="$vhost_dir/$domain.conf"
 
-#create the apache config file
-sudo touch /etc/apache2/sites-available/$domain.conf
-printf "[${green}${icon_ok}${nocolor}] Apache config file created with success!\n"
+  section "4. PHP-FPM"
+  setup_php_fpm
 
-#create the virtual host apache file
-redirect_to_https=""
-if [ -n "$ssl_support" ]; then
-	redirect_to_https="Redirect / $website_url"
-fi
-sudo sh -c "echo '$(cat <<EOF
+  cd "$path" || die "Cannot enter the $path directory."
+
+  # check the log directory and create if not exists
+  if [ ! -d "${path}log" ]; then
+    mkdir "${path}log" || die "Cannot create the log directory."
+    ok "Log directory created."
+  fi
+
+  # check the public_dir and create if not exists
+  if [ ! -d "${path}${public_dir}" ]; then
+    mkdir -p "${path}${public_dir}" || die "Cannot create the $public_dir directory."
+    ok "$public_dir directory created."
+  fi
+
+  section "5. INSTALL APPLICATION"
+  waiting "Do you want to install an Application?"
+  echo ""
+  install_application
+
+  # check if there is files inside website directory
+  if [ -z "$(ls -A "${path}${public_dir}")" ]; then
+    echo "<?php phpinfo();" > "${path}${public_dir}/index.php"
+    get_user_ini > "${path}${public_dir}/.user.ini"
+  fi
+
+  section "6. SSL CERTIFICATE"
+  waiting "Do you want to add an SSL Certificate to ${green}$domain${nocolor}?"
+  echo ""
+  setup_ssl
+
+  # set the directory permissions
+  sudo chown -R "$web_user:$web_user" "${path}${public_dir}"
+  sudo chmod -R g+w "${path}${public_dir}"
+  ok "Permissions setted to public directory!"
+
+  set_selinux_context
+
+  # create the symbolic link to www
+  sudo mkdir -p "$www_dir"
+  sudo ln -s "$(readlink -f "$path")" "$www_dir/$domain" || die "Cannot create the link into /var/www."
+  ok "Symbolic link created into /var/www"
+
+  # create the virtual host apache file
+  local redirect_to_https=""
+  if [ -n "$ssl_support" ]; then
+    redirect_to_https="Redirect / $website_url"
+  fi
+  sudo tee "$conf" > /dev/null <<EOF || die "Cannot write $conf."
 <VirtualHost *:80>
   ServerName $domain
   ServerAlias $server_alias
@@ -837,34 +812,145 @@ sudo sh -c "echo '$(cat <<EOF
   DocumentRoot /var/www/$domain/$public_dir
   ErrorLog /var/www/$domain/log/error.log
   CustomLog /var/www/$domain/log/access.log combined
-  
+
   $redirect_to_https
 
+$(directory_block)
 $fastcgi
 </VirtualHost>
 $ssl_support
 EOF
-)' >> /etc/apache2/sites-available/$domain.conf"
-printf "[${green}${icon_ok}${nocolor}] Virtual host created! For extra options, edit this file: /etc/apache2/sites-enabled/$domain.conf\n"
+  ok "Virtual host created! For extra options, edit this file: ${conf#"$LVH_ROOT"}"
 
-#Enable the site
-sudo a2ensite $domain.conf > /dev/null 2>&1
+  # enable the site
+  if [ "$platform" == "debian" ]; then
+    sudo a2ensite "$domain.conf" > /dev/null 2>&1 || die "Cannot enable the site $domain."
+  fi
+  restart_apache || exit 1
+  restart_fail2ban
 
-#restart apache
-sudo service apache2 restart > /dev/null 2>&1
-printf "[${green}${icon_ok}${nocolor}] Apache reloaded!\n"
+  # add the domain to hosts, wildcard aliases are not supported there
+  local hosts_line="127.0.0.1	$domain" alias_name
+  for alias_name in "${aliases[@]}"; do
+    [[ "$alias_name" == \** ]] || hosts_line+=" $alias_name"
+  done
+  echo "$hosts_line" | sudo tee -a "$hosts_file" > /dev/null
+  ok "Website added to /etc/hosts!"
 
-#if exists fail2ban reload
-if command -v fail2ban-client &>/dev/null; then
-  sudo systemctl restart fail2ban.service
-  printf "[${green}${icon_ok}${nocolor}] fail2ban restarted!\n\n\n"
+  printf '\n[%b] %s\n' "${green}${icon_rocket}${nocolor}" "The Force will be with you. Always. Virtual host created. Go to $website_url"
+}
+
+#############################################################
+# Main
+#############################################################
+main() {
+  local option alias_list="" custom_public_dir="" alias_name
+
+  while getopts 'ha:d:' option; do
+    case "${option}" in
+      h)
+        display_help
+        exit 0
+        ;;
+      a) alias_list=$OPTARG ;;
+      d) custom_public_dir=$OPTARG ;;
+      *)
+        display_help
+        exit 1
+        ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+
+  # check dependencies
+  detect_platform
+  if [ "$platform" == "debian" ]; then
+    [ -n "$(ls -A "$php_dir" 2>/dev/null)" ] || die "Sorry, but ${green}/etc/php${nocolor} is required."
+  elif [ "$platform" == "arch" ]; then
+    [ -d "$php_dir" ] || die "Sorry, but ${green}/etc/php${nocolor} is required."
+    grep -qE '^[[:space:]]*Include(Optional)?[[:space:]]+conf/lamp-vhosts/' "$apache_dir/conf/httpd.conf" ||
+      die "Add ${green}IncludeOptional conf/lamp-vhosts/*.conf${nocolor} to /etc/httpd/conf/httpd.conf (./install.sh does it)."
+    sudo mkdir -p "$vhost_dir"
+  fi
+
+  # check if the last argument is a valid directory
+  if [ $# -ne 1 ] || [ ! -d "$1" ]; then
+    die "Type the directory that include your website (with final slash). ${red}N.B.${nocolor} rename the directory with website domain. Example: www.example.com"
+  fi
+
+  # full path of website, and domain name that is used for virtual host
+  path="$(cd "$1" && pwd)"
+  domain=$(basename "$path")
+  path="${path%/}/"
+  is_valid_hostname "$domain" || die "The directory name '$domain' is not a valid domain name."
+
+  # aliases, comma or space separated
+  IFS=', ' read -r -a aliases <<< "$alias_list"
+  for alias_name in "${aliases[@]}"; do
+    is_valid_hostname "${alias_name#\*.}" || die "'$alias_name' is not a valid alias."
+  done
+  server_alias="${aliases[*]}"
+  hosts_domain="$domain${server_alias:+ $server_alias}"
+  certbot_domains=$domain
+  for alias_name in "${aliases[@]}"; do
+    certbot_domains+=",$alias_name"
+  done
+
+  # default file directory, or the custom one
+  public_dir="public_html"
+  if [ -n "$custom_public_dir" ]; then
+    public_dir=${custom_public_dir%/}
+    if [[ ! "$public_dir" =~ ^[A-Za-z0-9_./-]+$ || "$public_dir" == /* || "/$public_dir/" == */../* ]]; then
+      die "The public directory must be a relative path inside the website directory."
+    fi
+  fi
+
+  website_url="http://$domain/"
+  environment_type=""
+  action_type=""
+  fastcgi=""
+  fastcgi_ssl=""
+  fastcgi_pool_name=${domain//./}
+  ssl_support=""
+
+  section "1. ENVIRONMENT TYPE"
+  # ask the sudo password now
+  sudo true || die "sudo is required."
+  waiting "Choose the environment type for ${green}$domain${nocolor}"
+  echo ""
+  choose environment_type "Type 1 or 2: " "development" "production"
+  if [ "$environment_type" == "development" ]; then
+    ok "Good, I will create the ssl certificate with mkcert for local use only."
+  else
+    ok "Make sure you have added the domain dns that point to this server for activate the let's encrypt certificate."
+  fi
+
+  section "2. VIRTUAL HOST"
+  waiting "Do you want to CREATE or DELETE the virtual host ${green}$domain${nocolor}?"
+  echo ""
+  choose action_type "Type 1 or 2: " "create" "delete"
+  if [ "$action_type" == "create" ]; then
+    if [ -e "$www_dir/$domain" ] || [ -L "$www_dir/$domain" ] || [ -e "$vhost_dir/$domain.conf" ]; then
+      die "Sorry, but this virtual host already exists."
+    fi
+    check_home_access "$path"
+  fi
+  ok "Good, I will to ${green}$action_type${nocolor} the virtual host. Now..."
+
+  section "3. DATABASE"
+  waiting "Do you want to ${green}$action_type${nocolor} the database?"
+  echo ""
+  local answer
+  choose answer "Type 1 or 2: " "Yes" "No"
+  [ "$answer" == "No" ] || manage_database
+
+  if [ "$action_type" == "delete" ]; then
+    delete_virtual_host
+  else
+    create_virtual_host
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
 fi
-
-#Add the domain to hosts
-sudo sh -c "echo '127.0.0.1	$hosts_domain' >> /etc/hosts"
-printf "[${green}${icon_ok}${nocolor}] Website added to /etc/hosts!\n\n\n"
-
-#print the final message
-printf "[${green}${icon_rocket}${nocolor}] The Force will be with you. Always. Virtual host created. Go to $website_url\n"
-
-exit 0
