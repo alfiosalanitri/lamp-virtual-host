@@ -79,8 +79,6 @@ The script then asks, in this order:
 
 In production, the DNS of the domain and of every alias must already point to your server.
 
-![usage](./demo-usage.gif)
-
 # REQUIREMENTS
 - A supported distribution (see above)
 - Stack Lamp: Apache (required), Php (required), Mysql or MariaDB (optional)
