@@ -5,12 +5,14 @@ ssl certificate*
 > 📖 Full write-up (how it works, design choices, limitations): [alfiosalanitri.it/projects/lamp-virtual-host](https://www.alfiosalanitri.it/projects/lamp-virtual-host)
 
 # DESCRIPTION
-With lamp_virtual_host bash script you can add/delete an apache virtual host to/from your LAMP stack. You can also to add a database with custom user associated and choose one of yours fast-cgi php module if installed.
+`lamp_virtual_host` is a bash script that creates and deletes Apache virtual hosts on a LAMP stack. For each website it can also:
 
-If you choose development environment option, the script will add the ssl certificate with mkcert package if installed on your machine.
-If you choose production environment, the script will add the ssl certificate with certbot and let's encrypt. Note that this step requires the dns for domain and aliases setted to your server ip address before run the script.
+- create a database with its own user (MySQL or MariaDB)
+- give it a dedicated PHP-FPM pool, with the PHP version you choose where the distribution allows several
+- add an SSL certificate: [mkcert](https://github.com/FiloSottile/mkcert) in development, [Let's Encrypt](https://certbot.eff.org/) in production
+- install WordPress, PrestaShop or Laravel
 
-You can also choose if auto install Wordpress, Prestashop or Laravel application in your virtual host. (see demo gif)
+It runs on Debian, Ubuntu, Arch Linux, Fedora and their derivatives.
 
 # SUPPORTED DISTRIBUTIONS
 | Family | Virtual hosts | PHP-FPM | Web user |
@@ -52,6 +54,31 @@ sudo make uninstall
 On Arch, when you don't use `install.sh`, add `IncludeOptional conf/lamp-vhosts/*.conf` to `httpd.conf`.
 
 # USAGE
+Create a directory named like your domain, then pass it to the script:
+
+```bash
+mkdir -p /srv/www/www.example.com
+lamp_virtual_host /srv/www/www.example.com
+lamp_virtual_host -a example.com,shop.example.com -d public /srv/www/www.example.com
+```
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `-a` | aliases, comma separated | none |
+| `-d` | public directory, relative to the website directory | `public_html` |
+| `-h` | help | |
+
+The script then asks, in this order:
+
+1. environment: development or production
+2. create or delete
+3. database and database user (optional)
+4. PHP-FPM, and its version on Debian and Ubuntu (create only)
+5. application to install (create only)
+6. SSL certificate (create only)
+
+In production, the DNS of the domain and of every alias must already point to your server.
+
 ![usage](./demo-usage.gif)
 
 # REQUIREMENTS
@@ -61,15 +88,20 @@ On Arch, when you don't use `install.sh`, add `IncludeOptional conf/lamp-vhosts/
 - [mkcert](https://github.com/FiloSottile/mkcert#linux) for development stage or [certbot](https://certbot.eff.org/) for production stage, to activate the ssl certificate (optional)
 - wget, tar, unzip and [composer](https://getcomposer.org/) for application installation (optional)
 
-# Applications which may be installed
-- Wordpress
-- Prestashop
-- Laravel
-       
 # DELETING A VIRTUAL HOST
 Deletion removes the vhost, its PHP-FPM pool, the `/etc/hosts` line and, if you ask for it, the database and its user. In development it removes the mkcert files, in production it also runs `certbot delete` for the domain. Your website files are kept.
 
+# TROUBLESHOOTING
+| Problem | What to do |
+| --- | --- |
+| `Apache not restarted` | `sudo apachectl configtest` shows the broken line |
+| `403 Forbidden` | check that the web server user can enter every directory above the website |
+| The browser does not trust the local certificate | run `mkcert -install` once, as your user |
+| `this virtual host already exists` | run the script again and choose delete, or remove the leftover `<domain>.conf` |
+
 # DEVELOPMENT
+Project conventions are in [AGENTS.md](AGENTS.md), terms and design decisions in [CONTEXT.md](CONTEXT.md).
+
 ```bash
 make check              # shellcheck + bats, the system is not touched
 make check-docker       # same, without installing anything
