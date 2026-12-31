@@ -75,6 +75,7 @@ make check              # shellcheck + bats, the system is not touched
 make check-docker       # same, without installing anything
 make test-integration   # real LAMP stack in a disposable container
 make test-integration DISTRO=fedora:42
+make clean              # remove the docker images built by the targets above
 ```
 Other values for `DISTRO`: `debian:bookworm` (default), `ubuntu:24.04`, `archlinux:latest` (x86_64 only).
 

@@ -10,7 +10,7 @@ SCRIPTS := lamp_virtual_host install.sh tests/helpers.bash tests/integration/run
 IMAGE := lamp-virtual-host-test:$(subst /,-,$(subst :,-,$(DISTRO)))
 
 .DEFAULT_GOAL := help
-.PHONY: help setup install link uninstall lint test check image check-docker test-integration
+.PHONY: help setup install link uninstall lint test check image check-docker test-integration clean
 
 help: ## Show this help
 	@awk -F':.*## ' '/^[a-z-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -44,3 +44,7 @@ check-docker: image ## Run lint and tests inside docker
 
 test-integration: image ## Run the end to end test on a real LAMP stack (docker)
 	docker run --rm -v "$(CURDIR)":/src:ro $(IMAGE) /src/tests/integration/run.sh
+
+clean: ## Remove the docker images built by the test targets
+	@images=$$(docker images --format '{{.Repository}}:{{.Tag}}' lamp-virtual-host-test) || exit 1; \
+	if [ -n "$$images" ]; then docker rmi $$images; else echo "Nothing to clean."; fi

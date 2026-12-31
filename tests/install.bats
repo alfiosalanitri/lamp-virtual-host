@@ -81,3 +81,10 @@ setup() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"+ dnf install -y"*"mod_ssl"* ]]
 }
+
+@test "make clean removes only the test images" {
+  stub docker 'echo "docker $*" >> "$STUB_LOG"; [ "$1" != images ] || echo lamp-virtual-host-test:fedora-42'
+  make -C "$REPO" clean
+  grep -qx "docker images --format {{.Repository}}:{{.Tag}} lamp-virtual-host-test" "$STUB_LOG"
+  grep -qx "docker rmi lamp-virtual-host-test:fedora-42" "$STUB_LOG"
+}
